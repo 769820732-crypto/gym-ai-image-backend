@@ -454,6 +454,10 @@ function buildMemberImageAnalysisApiRequest({ imagesBase64, memberName }) {
       ],
       temperature: 0.2
     }
+  if (MEMBER_ANALYSIS_PROVIDER === "aliyun" && /^qwen3\.6-(plus|flash)(-|$)/.test(MEMBER_ANALYSIS_MODEL)) {
+    body.enable_thinking = false
+    body.max_tokens = 1024
+  }
   const payload = JSON.stringify(body)
   const options = {
     hostname: baseUrl.hostname,
@@ -475,8 +479,16 @@ function callMemberImageAnalysisApi({ imagesBase64, memberName }) {
   const { payload, options } = buildMemberImageAnalysisApiRequest({ imagesBase64, memberName })
 
   return new Promise((resolve, reject) => {
+    let deadline
+    const finish = (error, result) => {
+      clearTimeout(deadline)
+      if (error) reject(error)
+      else resolve(result)
+    }
     const req = https.request(options, (apiRes) => {
       let body = ""
+      apiRes.on("error", error => finish(error))
+      apiRes.on("aborted", () => finish(new Error("图片识别连接中断，请稍后重试。")))
       apiRes.on("data", chunk => {
         body += chunk
       })
@@ -485,7 +497,7 @@ function callMemberImageAnalysisApi({ imagesBase64, memberName }) {
         try {
           json = JSON.parse(body)
         } catch (error) {
-          reject(new Error(`Vision API returned invalid JSON: ${body.slice(0, 300)}`))
+          finish(new Error("图片识别服务返回格式异常，请稍后重试。"))
           return
         }
 
@@ -495,18 +507,24 @@ function callMemberImageAnalysisApi({ imagesBase64, memberName }) {
             json.message ||
             json.msg ||
             JSON.stringify(json).slice(0, 300)
-          reject(new Error(`Vision API request failed: ${apiRes.statusCode} ${message}`))
+          finish(new Error(`Vision API request failed: ${apiRes.statusCode} ${message}`))
           return
         }
 
-        resolve(json)
+        finish(null, json)
       })
     })
 
-    req.on("timeout", () => {
-      req.destroy(new Error("Vision API request timed out."))
-    })
-    req.on("error", reject)
+    const abortForTimeout = () => {
+      const error = new Error("图片识别等待超时，请先保留 1 张清晰的数据图再试；也可以手动填写数据后生成月总结。")
+      error.code = "MEMBER_ANALYSIS_TIMEOUT"
+      finish(error)
+      req.destroy(error)
+    }
+    // Bound connection setup and slow responses as well as socket inactivity.
+    deadline = setTimeout(abortForTimeout, 120000)
+    req.on("timeout", abortForTimeout)
+    req.on("error", error => finish(error))
     req.write(payload)
     req.end()
   })
@@ -676,11 +694,23 @@ async function handleAnalyzeMemberImages(req, res) {
     return
   }
 
-  const result = await callMemberImageAnalysisApi({ imagesBase64, memberName })
-  sendJson(res, 200, {
-    ok: true,
-    analysis: extractMemberImageAnalysis(result)
-  })
+  const startedAt = Date.now()
+  const requestId = crypto.randomUUID()
+  try {
+    const result = await callMemberImageAnalysisApi({ imagesBase64, memberName })
+    const analysis = extractMemberImageAnalysis(result)
+    console.log(JSON.stringify({ event: "member_analysis", requestId, model: MEMBER_ANALYSIS_MODEL,
+      imageCount: imagesBase64.length, elapsedMs: Date.now() - startedAt, outcome: "success" }))
+    sendJson(res, 200, { ok: true, analysis })
+  } catch (error) {
+    const timedOut = error.code === "MEMBER_ANALYSIS_TIMEOUT"
+    console.warn(JSON.stringify({ event: "member_analysis", requestId, model: MEMBER_ANALYSIS_MODEL,
+      imageCount: imagesBase64.length, elapsedMs: Date.now() - startedAt,
+      outcome: timedOut ? "timeout" : "error" }))
+    sendJson(res, timedOut ? 504 : 502, {
+      ok: false, error: error.message, code: timedOut ? "MEMBER_ANALYSIS_TIMEOUT" : "MEMBER_ANALYSIS_FAILED", requestId
+    })
+  }
 }
 
 function getHealthInfo() {
@@ -695,6 +725,7 @@ function getHealthInfo() {
     visionModel: VISION_MODEL,
     memberAnalysisProvider: MEMBER_ANALYSIS_PROVIDER,
     memberAnalysisModel: MEMBER_ANALYSIS_MODEL,
+    memberAnalysisRevision: "2026-12-11-fast-extraction-v2",
     hasMemberAnalysisApiKey: Boolean(MEMBER_ANALYSIS_API_KEY),
     hasBackendAccessToken: Boolean(BACKEND_ACCESS_TOKEN),
     configuredBaseUrl: RAW_OPENAI_BASE_URL,

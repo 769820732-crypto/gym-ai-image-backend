@@ -200,6 +200,9 @@ assert.strictEqual(aliyunAnalysisRequest.request.options.hostname, "dashscope.al
 assert.strictEqual(aliyunAnalysisRequest.request.options.path, "/compatible-mode/v1/chat/completions")
 assert.strictEqual(aliyunAnalysisRequest.request.options.headers.Authorization, "Bearer aliyun-test-key")
 assert.strictEqual(aliyunAnalysisRequest.request.body.model, "qwen3.6-plus")
+assert.strictEqual(aliyunAnalysisRequest.request.body.enable_thinking, false)
+assert.strictEqual(aliyunAnalysisRequest.request.body.max_tokens, 1024)
+assert.strictEqual(analysisRequest.body.enable_thinking, undefined, "Volcengine must not receive Aliyun parameters")
 assert.ok(aliyunAnalysisRequest.request.body.messages[0].content.some(item => item.type === "text"))
 assert.strictEqual(
   aliyunAnalysisRequest.request.body.messages[0].content.filter(item => item.type === "image_url").length,
